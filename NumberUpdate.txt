@@ -1,0 +1,555 @@
+# -*- coding: utf-8 -*-
+import logging
+import os
+import json
+import random
+import string
+import time
+from datetime import datetime
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler,
+    MessageHandler, filters, ContextTypes, ConversationHandler
+)
+
+# ================== НАСТРОЙКИ ==================
+BOT_TOKEN = "9274423034:AAHZtQlaplsbN5b_Ivm8l_IvWuVWfJKdxRI"  # Новый токен
+CREATOR_ID = 1624303064
+
+CHANNEL_URL = "https://t.me/slivuxvivane"
+CHANNEL_NAME = "Наш канал"
+
+NOOMICLONE_URL = "https://drive.google.com/file/d/1386Ig5OT6L7IFopNcfJppXPAGlWm5oYP/view?usp=drivesdk"
+
+PAY_CARD = "2202208902619742"
+PAY_PRICE = "100 ₽"
+
+# ================== АНТИСПАМ ==================
+SPAM_LIMIT = 3
+SPAM_WINDOW = 600
+SPAM_BLOCK_TIME = 1800
+
+# ================== ПУТИ ==================
+BASE_DIR = os.environ.get(
+    "DATA_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_files")
+)
+os.makedirs(BASE_DIR, exist_ok=True)
+
+FILE_JNI = os.path.join(BASE_DIR, "jni.zip")
+FILE_MOD = os.path.join(BASE_DIR, "mod.zip")
+CACHE_FILE = os.path.join(BASE_DIR, "cache.json")
+BR_KEYS_FILE = os.path.join(BASE_DIR, "br_keys.json")
+ORDERS_FILE = os.path.join(BASE_DIR, "orders.json")
+USERS_FILE = os.path.join(BASE_DIR, "users.json")
+SPAM_FILE = os.path.join(BASE_DIR, "spam.json")
+PROMOS_FILE = os.path.join(BASE_DIR, "promos.json")
+
+logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Состояния
+WAIT_JNI, WAIT_MOD, WAIT_BR_KEY, WAIT_KEY_LIMIT, WAIT_SCREENSHOT, WAIT_PROMO_INPUT, WAIT_PROMO_LIMIT = range(7)
+
+# ================== БАЗА ДАННЫХ ==================
+def load_json(path, default=None):
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except:
+            return default if default is not None else {}
+    return default if default is not None else {}
+
+def save_json(path, data):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except:
+        pass
+
+def get_keys(): return load_json(BR_KEYS_FILE, {})
+
+cache = load_json(CACHE_FILE, {})
+orders = load_json(ORDERS_FILE, {})
+users = load_json(USERS_FILE, {})
+spam = load_json(SPAM_FILE, {})
+promos = load_json(PROMOS_FILE, {})
+
+# ================== АНТИСПАМ ==================
+def check_spam(user_id):
+    uid = str(user_id)
+    now = time.time()
+    data = spam.get(uid, {"times": [], "blocked_until": 0})
+    
+    if data.get("blocked_until", 0) > now:
+        left = int(data["blocked_until"] - now)
+        return False, f"🚫 *Вы заблокированы за спам.*\n\nОсталось: *{left // 60} мин {left % 60} сек*"
+        
+    times = [t for t in data.get("times", []) if now - t < SPAM_WINDOW]
+    data["times"] = times
+    
+    if len(times) >= SPAM_LIMIT:
+        data["blocked_until"] = now + SPAM_BLOCK_TIME
+        data["times"] = []
+        spam[uid] = data
+        save_json(SPAM_FILE, spam)
+        return False, f"🚫 *Слишком много заявок!*\n\nЗаблокированы на *{SPAM_BLOCK_TIME // 60} минут*."
+        
+    data["times"].append(now)
+    spam[uid] = data
+    save_json(SPAM_FILE, spam)
+    return True, ""
+
+def is_blocked(user_id):
+    now = time.time()
+    data = spam.get(str(user_id), {})
+    until = data.get("blocked_until", 0)
+    if until > now:
+        return True, int(until - now)
+    return False, 0
+
+# ================== КЛЮЧИ ==================
+def gen_br_key():
+    alphabet = string.ascii_uppercase + string.digits
+    parts = ["".join(random.choices(alphabet, k=4)) for _ in range(3)]
+    return "BR-" + "-".join(parts)
+
+def has_br_access(user_id):
+    if user_id == CREATOR_ID: return True
+    keys = get_keys()
+    for k, v in keys.items():
+        if user_id in v.get("used_by", []): return True
+    return False
+
+def activate_br_key(key, user_id):
+    keys = get_keys()
+    key = key.strip().upper()
+    if key not in keys: return False, "❌ Ключ не найден."
+    info = keys[key]
+    used_by = info.get("used_by", [])
+    max_uses = info.get("max_uses", 1)
+    if user_id in used_by: return True, "✅ У тебя уже активирован этот ключ."
+    if len(used_by) >= max_uses: return False, f"❌ Ключ исчерпан."
+    used_by.append(user_id)
+    info["used_by"] = used_by
+    keys[key] = info
+    save_json(BR_KEYS_FILE, keys)
+    return True, f"✅ Ключ активирован! Мод доступен."
+
+def create_key_with_limit(limit):
+    keys = get_keys()
+    new_key = gen_br_key()
+    while new_key in keys: new_key = gen_br_key()
+    keys[new_key] = {"created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "max_uses": limit, "used_by": []}
+    save_json(BR_KEYS_FILE, keys)
+    return new_key
+
+# ================== ПРОМОКОДЫ ==================
+def activate_promo(code, user_id):
+    code = code.strip().upper()
+    if code not in promos:
+        return False, "❌ Промокод не найден."
+    
+    info = promos[code]
+    used_by = info.get("used_by", [])
+    
+    if user_id in used_by:
+        return False, "❌ Ты уже активировал этот промокод."
+    if len(used_by) >= info.get("max_uses", 1):
+        return False, "❌ Промокод исчерпан."
+
+    # Создаем ключ и активируем его
+    new_key = create_key_with_limit(1)
+    activate_br_key(new_key, user_id)
+    
+    used_by.append(user_id)
+    info["used_by"] = used_by
+    promos[code] = info
+    save_json(PROMOS_FILE, promos)
+    
+    return True, f"✅ *Промокод активирован!*\n\n🔑 Твой ключ: `{new_key}`\n(уже активирован — можешь скачать мод)"
+
+# ================== КЛАВИАТУРЫ ==================
+def main_keyboard(user_id):
+    buttons = [
+        [InlineKeyboardButton("🎮 Мод на Black Russia", callback_data="br_menu")],
+        [InlineKeyboardButton("🎮 Мод на Noomiclone", callback_data="noomi_menu")],
+        [InlineKeyboardButton("🎟 Ввести промокод", callback_data="enter_promo")],
+        [InlineKeyboardButton(f"📢 {CHANNEL_NAME}", url=CHANNEL_URL)],
+    ]
+    if user_id == CREATOR_ID:
+        buttons.append([InlineKeyboardButton("⚙️ Админ-панель", callback_data="admin_panel")])
+    return InlineKeyboardMarkup(buttons)
+
+def br_menu_keyboard(user_id):
+    if has_br_access(user_id):
+        return InlineKeyboardMarkup([[InlineKeyboardButton("📁 JNI", callback_data="get_jni")], [InlineKeyboardButton("🎮 Мод", callback_data="get_mod")], [InlineKeyboardButton("🔙 Назад", callback_data="back_main")]])
+    else:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("📁 JNI", callback_data="get_jni")], [InlineKeyboardButton("🔑 Ввести ключ", callback_data="enter_br_key")], [InlineKeyboardButton(f"🛒 Купить ключ — {PAY_PRICE}", callback_data="buy_key")], [InlineKeyboardButton("🔙 Назад", callback_data="back_main")]])
+
+def noomi_menu_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📥 Получить мод", callback_data="get_noomi")], [InlineKeyboardButton("🔙 Назад", callback_data="back_main")]])
+
+def buy_key_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("✅ Я оплатил", callback_data="paid")], [InlineKeyboardButton("🔙 Назад", callback_data="br_menu")]])
+
+def admin_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📤 Загрузить JNI", callback_data="upload_jni")],
+        [InlineKeyboardButton("📤 Загрузить Мод BR", callback_data="upload_mod")],
+        [InlineKeyboardButton("🔑 Создать ключ BR", callback_data="create_br_key")],
+        [InlineKeyboardButton("📋 Список ключей BR", callback_data="list_br_keys")],
+        [InlineKeyboardButton("🎟 Создать промокод", callback_data="create_promo")],
+        [InlineKeyboardButton("📋 Список промокодов", callback_data="list_promos")],
+        [InlineKeyboardButton("🧾 Заявки на покупку", callback_data="list_orders")],
+        [InlineKeyboardButton("🚫 Заблокированные", callback_data="list_blocked")],
+        [InlineKeyboardButton("🔙 Назад", callback_data="back_main")],
+    ])
+
+# ================== КОМАНДЫ ==================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    users[str(user.id)] = {"first_name": user.first_name, "username": user.username or ""}
+    save_json(USERS_FILE, users)
+    await update.message.reply_text(f"👋 Привет, *{user.first_name}*!\n\nТут ты можешь быстро найти что ты хочешь.\n\n📢 *{CHANNEL_NAME}:*\n{CHANNEL_URL}", parse_mode="Markdown", reply_markup=main_keyboard(user.id), disable_web_page_preview=True)
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != CREATOR_ID: return
+    await update.message.reply_text("⚙️ *Админ-панель*", parse_mode="Markdown", reply_markup=admin_keyboard())
+
+# ================== ОТПРАВКА ФАЙЛА ==================
+async def send_file_fast(message, file_path, cache_key, filename, caption):
+    if cache_key in cache:
+        try:
+            await message.reply_document(document=cache[cache_key], filename=filename, caption=caption, parse_mode="Markdown")
+            return
+        except: cache.pop(cache_key, None)
+    if not os.path.exists(file_path):
+        await message.reply_text(f"⚠️ Файл `{filename}` ещё не загружен.")
+        return
+    with open(file_path, "rb") as f:
+        sent = await message.reply_document(document=f, filename=filename, caption=caption, parse_mode="Markdown")
+    if sent.document:
+        cache[cache_key] = sent.document.file_id
+        save_json(CACHE_FILE, cache)
+
+# ================== ОБРАБОТЧИК КНОПОК ==================
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user_id = query.from_user.id
+    data = query.data
+
+    if data == "br_menu":
+        text = "🎮 *Мод на Black Russia*\n\n✅ Доступ открыт." if has_br_access(user_id) else "🎮 *Мод на Black Russia*\n\n📁 JNI — бесплатно\n🔒 Мод — нужен ключ"
+        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=br_menu_keyboard(user_id))
+    elif data == "enter_br_key":
+        await query.edit_message_text("🔑 *Ввод ключа*\n\nОтправь ключ сообщением.", parse_mode="Markdown")
+        return WAIT_BR_KEY
+    elif data == "get_jni":
+        await send_file_fast(query.message, FILE_JNI, "jni", "jni.zip", "📁 *JNI*")
+    elif data == "get_mod":
+        if not has_br_access(user_id):
+            await query.answer("🔒 У вас не активирован ключ", show_alert=True)
+            return
+        await send_file_fast(query.message, FILE_MOD, "mod", "mod.zip", "🎮 *Мод BR*")
+    elif data == "buy_key":
+        blocked, msg = is_blocked(user_id)
+        if blocked:
+            await query.answer(f"🚫 Заблокированы.\nОсталось: {msg // 60} мин", show_alert=True)
+            return
+        await query.edit_message_text(f"🛒 *Покупка ключа*\n\n💰 Цена: *{PAY_PRICE}*\n\n📋 *Реквизиты:*\n💳 Карта: `{PAY_CARD}`\n\n1. Переведи *{PAY_PRICE}*\n2. Нажми «✅ Я оплатил»\n3. Отправь *скриншот*", parse_mode="Markdown", reply_markup=buy_key_keyboard())
+    elif data == "paid":
+        blocked, msg = is_blocked(user_id)
+        if blocked:
+            await query.answer(f"🚫 Заблокированы.\nОсталось: {msg // 60} мин", show_alert=True)
+            return
+        await query.edit_message_text("📸 *Отправь скриншот оплаты*\n\nОтправь **фото**.\n\n❌ Отмена: /cancel", parse_mode="Markdown")
+        return WAIT_SCREENSHOT
+    
+    # === ПРОМОКОДЫ ===
+    elif data == "enter_promo":
+        await query.edit_message_text("🎟 *Ввод промокода*\n\nОтправь промокод сообщением.\n\n❌ Отмена: /cancel", parse_mode="Markdown")
+        return WAIT_PROMO_INPUT
+        
+    elif data == "create_promo":
+        if user_id != CREATOR_ID: return
+        await query.edit_message_text("🎟 *Создание промокода*\n\n**Шаг 1/2:** Отправь название промокода (латиницей, без пробелов).\nПример: `NEWYEAR`", parse_mode="Markdown")
+        context.user_data["promo_code"] = None
+        return WAIT_PROMO_LIMIT
+
+    elif data == "list_promos":
+        if user_id != CREATOR_ID: return
+        if not promos:
+            await query.edit_message_text("🎟 Промокодов нет.", reply_markup=admin_keyboard())
+            return
+        lines, btns = [], []
+        for code, v in list(promos.items())[:10]:
+            used = len(v.get("used_by", []))
+            mx = v.get("max_uses", 1)
+            lines.append(f"• `{code}` — {'🟢' if mx-used>0 else '🔴'} {used}/{mx}")
+            btns.append([InlineKeyboardButton(f"🗑 Удалить {code}", callback_data=f"delpromo_{code}")])
+        btns.append([InlineKeyboardButton("🔙 Назад", callback_data="admin_panel")])
+        await query.edit_message_text("🎟 *Промокоды:*\n\n" + "\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(btns))
+        
+    elif data.startswith("delpromo_"):
+        if user_id != CREATOR_ID: return
+        code = data[len("delpromo_"):]
+        if code in promos:
+            promos.pop(code)
+            save_json(PROMOS_FILE, promos)
+        await query.edit_message_text(f"✅ Промокод `{code}` удалён.", parse_mode="Markdown", reply_markup=admin_keyboard())
+
+    # === ОСТАЛЬНОЕ ===
+    elif data == "noomi_menu":
+        await query.edit_message_text("🎮 *Мод на Noomiclone*\n\nНажми «Получить мод».", parse_mode="Markdown", reply_markup=noomi_menu_keyboard())
+    elif data == "get_noomi":
+        await query.message.reply_text(f"🎮 *Мод на Noomiclone*\n\n📥 *Скачать:* {NOOMICLONE_URL}", parse_mode="Markdown", disable_web_page_preview=True)
+    elif data == "admin_panel":
+        if user_id != CREATOR_ID: return
+        await query.edit_message_text("⚙️ *Админ-панель*", parse_mode="Markdown", reply_markup=admin_keyboard())
+    elif data == "create_br_key":
+        if user_id != CREATOR_ID: return
+        await query.edit_message_text("🔑 *Создание ключа BR*\n\nСколько человек смогут активировать? (1–100)", parse_mode="Markdown")
+        return WAIT_KEY_LIMIT
+    elif data == "list_br_keys":
+        if user_id != CREATOR_ID: return
+        keys = get_keys()
+        if not keys: await query.edit_message_text("🔑 Ключей нет.", reply_markup=admin_keyboard()); return
+        lines, btns = [], []
+        for k, v in list(keys.items())[:10]:
+            used = len(v.get("used_by", [])); mx = v.get("max_uses", 1)
+            lines.append(f"• `{k}` — {'🟢' if mx-used>0 else '🔴'} {used}/{mx}")
+            btns.append([InlineKeyboardButton(f"🗑 Удалить {k[-9:]}", callback_data=f"delkey_{k}")])
+        btns.append([InlineKeyboardButton("🔙 Назад", callback_data="admin_panel")])
+        await query.edit_message_text("🔑 *Ключи:*\n\n" + "\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(btns))
+    elif data.startswith("delkey_"):
+        if user_id != CREATOR_ID: return
+        key = data[len("delkey_"):]
+        keys = get_keys()
+        if key in keys: keys.pop(key); save_json(BR_KEYS_FILE, keys)
+        await query.edit_message_text(f"✅ Ключ удалён.", reply_markup=admin_keyboard())
+    elif data == "list_orders":
+        if user_id != CREATOR_ID: return
+        pending = {k: v for k, v in orders.items() if v.get("status") == "pending"}
+        if not pending: await query.edit_message_text("🧾 Заявок нет.", reply_markup=admin_keyboard()); return
+        lines, btns = [f"🧾 *Заявки* ({len(pending)}):"], []
+        for oid, o in list(pending.items())[:10]:
+            lines.append(f"\n👤 `{o['user_id']}` — {o['date']}")
+            btns.append([InlineKeyboardButton(f"✅ #{oid[-4:]}", callback_data=f"approve_{oid}"), InlineKeyboardButton(f"❌ #{oid[-4:]}", callback_data=f"reject_{oid}")])
+        btns.append([InlineKeyboardButton("🔙 Назад", callback_data="admin_panel")])
+        await query.edit_message_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(btns))
+    elif data.startswith("approve_") or data.startswith("reject_"):
+        if user_id != CREATOR_ID: return
+        action, oid = data.split("_", 1)
+        if oid not in orders: return
+        order = orders[oid]; target = order["user_id"]
+        if action == "approve":
+            new_key = create_key_with_limit(1)
+            activate_br_key(new_key, target)
+            order["status"] = "approved"; save_json(ORDERS_FILE, orders)
+            try: await context.bot.send_message(target, f"✅ *Оплата подтверждена!*\n\n🔑 Ключ: `{new_key}`\n(уже активирован)", parse_mode="Markdown", reply_markup=main_keyboard(target))
+            except: pass
+            await query.edit_message_text(f"✅ Одобрено.", reply_markup=admin_keyboard())
+        else:
+            order["status"] = "rejected"; save_json(ORDERS_FILE, orders)
+            try: await context.bot.send_message(target, "❌ *Оплата не подтверждена.*", parse_mode="Markdown")
+            except: pass
+            await query.edit_message_text(f"❌ Отклонено.", reply_markup=admin_keyboard())
+    elif data == "list_blocked":
+        if user_id != CREATOR_ID: return
+        now = time.time()
+        blocked = {uid: v for uid, v in spam.items() if v.get("blocked_until", 0) > now}
+        if not blocked:
+            await query.edit_message_text("🚫 Заблокированных нет.", reply_markup=admin_keyboard())
+            return
+        lines = [f"🚫 *Заблокированные* ({len(blocked)}):"]
+        btns = []
+        for uid, v in blocked.items():
+            left = int(v["blocked_until"] - now)
+            lines.append(f"\n👤 `{uid}` — {left // 60} мин")
+            btns.append([InlineKeyboardButton(f"✅ Разблокировать {uid}", callback_data=f"unblock_{uid}")])
+        btns.append([InlineKeyboardButton("🔙 Назад", callback_data="admin_panel")])
+        await query.edit_message_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(btns))
+    elif data.startswith("unblock_"):
+        if user_id != CREATOR_ID: return
+        target = data[len("unblock_"):]
+        if target in spam:
+            spam[target] = {"times": [], "blocked_until": 0}
+            save_json(SPAM_FILE, spam)
+        await query.edit_message_text(f"✅ Пользователь `{target}` разблокирован.", parse_mode="Markdown", reply_markup=admin_keyboard())
+        try: await context.bot.send_message(int(target), "✅ *Вы разблокированы.*", parse_mode="Markdown")
+        except: pass
+    elif data == "upload_jni":
+        if user_id != CREATOR_ID: return
+        await query.edit_message_text("📤 *Загрузка JNI*\n\nОтправь ZIP.", parse_mode="Markdown")
+        return WAIT_JNI
+    elif data == "upload_mod":
+        if user_id != CREATOR_ID: return
+        await query.edit_message_text("📤 *Загрузка Мода*\n\nОтправь ZIP.", parse_mode="Markdown")
+        return WAIT_MOD
+    elif data == "back_main":
+        await query.edit_message_text("Главное меню 👇", reply_markup=main_keyboard(user_id))
+    
+    return ConversationHandler.END
+
+# ================== СКРИНШОТ ==================
+async def receive_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        msg = update.message
+        if msg.text and msg.text.startswith("/"):
+            await msg.reply_text("Отменено. Нажми /start.")
+            return ConversationHandler.END
+
+        photo = msg.photo[-1] if msg.photo else None
+        doc = msg.document
+
+        if not photo and not doc:
+            await msg.reply_text("⚠️ Это не фото. Отправь скриншот картинкой.")
+            return WAIT_SCREENSHOT
+
+        allowed, spam_msg = check_spam(update.effective_user.id)
+        if not allowed:
+            await msg.reply_text(spam_msg, parse_mode="Markdown", reply_markup=main_keyboard(update.effective_user.id))
+            return ConversationHandler.END
+
+        file_id = photo.file_id if photo else doc.file_id
+        order_id = f"{update.effective_user.id}_{int(datetime.now().timestamp())}"
+        
+        orders[order_id] = {
+            "user_id": update.effective_user.id,
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "status": "pending"
+        }
+        save_json(ORDERS_FILE, orders)
+
+        await context.bot.send_photo(
+            CREATOR_ID, 
+            photo=file_id, 
+            caption=f"🧾 Новая заявка от @{update.effective_user.username or '—'} (ID: {update.effective_user.id})"
+        )
+
+        await msg.reply_text("✅ *Скриншот получен!*\nЖди подтверждения.", parse_mode="Markdown", reply_markup=main_keyboard(update.effective_user.id))
+        return ConversationHandler.END
+    except Exception as e:
+        logger.error(f"Ошибка: {e}")
+        await update.message.reply_text(f"❌ Ошибка: {e}")
+        return ConversationHandler.END
+
+# ================== ПРОМОКОДЫ (ВВОД И СОЗДАНИЕ) ==================
+async def receive_promo_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ok, msg = activate_promo(update.message.text, update.effective_user.id)
+    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_keyboard(update.effective_user.id))
+    return ConversationHandler.END
+
+async def receive_promo_limit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != CREATOR_ID: return
+    
+    # Если код еще не задан
+    if context.user_data.get("promo_code") is None:
+        code = update.message.text.strip().upper().replace(" ", "")
+        if len(code) < 3:
+            await update.message.reply_text("⚠️ Минимум 3 символа. Попробуй снова:")
+            return WAIT_PROMO_LIMIT
+        if code in promos:
+            await update.message.reply_text("⚠️ Такой промокод уже есть. Введи другой:")
+            return WAIT_PROMO_LIMIT
+            
+        context.user_data["promo_code"] = code
+        await update.message.reply_text(f"✅ Код: `{code}`\n\n**Шаг 2/2:** Сколько человек смогут активировать? (1-100)", parse_mode="Markdown")
+        return WAIT_PROMO_LIMIT
+        
+    # Если код уже задан, ждем лимит
+    else:
+        try:
+            limit = int(update.message.text.strip())
+            if limit < 1 or limit > 100: raise ValueError
+        except:
+            await update.message.reply_text("⚠️ Число от 1 до 100. Попробуй снова:")
+            return WAIT_PROMO_LIMIT
+            
+        code = context.user_data["promo_code"]
+        promos[code] = {"created_at": datetime.now().strftime("%Y-%m-%d %H:%M"), "max_uses": limit, "used_by": []}
+        save_json(PROMOS_FILE, promos)
+        
+        await update.message.reply_text(f"✅ *Промокод создан!*\n\n🎟 Код: `{code}`\n👥 Лимит: *{limit}*", parse_mode="Markdown", reply_markup=admin_keyboard())
+        return ConversationHandler.END
+
+# ================== ОСТАЛЬНЫЕ ФУНКЦИИ ==================
+async def receive_br_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ok, msg = activate_br_key(update.message.text, update.effective_user.id)
+    await update.message.reply_text(msg, reply_markup=main_keyboard(update.effective_user.id))
+    return ConversationHandler.END
+
+async def receive_key_limit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try: limit = int(update.message.text.strip())
+    except:
+        await update.message.reply_text("⚠️ Число от 1 до 100.")
+        return WAIT_KEY_LIMIT
+    new_key = create_key_with_limit(limit)
+    await update.message.reply_text(f"✅ Ключ: `{new_key}`\nЛимит: {limit}", parse_mode="Markdown", reply_markup=admin_keyboard())
+    return ConversationHandler.END
+
+async def receive_jni(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    doc = update.message.document
+    if not doc or not doc.file_name.endswith(".zip"):
+        await update.message.reply_text("⚠️ Нужен .zip"); return WAIT_JNI
+    msg = await update.message.reply_text("⏳ Скачиваю...")
+    tmp = os.path.join(BASE_DIR, "_tmp.zip")
+    nf = await doc.get_file(); await nf.download_to_drive(tmp)
+    if os.path.exists(FILE_JNI): os.remove(FILE_JNI)
+    os.replace(tmp, FILE_JNI)
+    cache.pop("jni", None); save_json(CACHE_FILE, cache)
+    await msg.edit_text("✅ JNI установлен!", reply_markup=admin_keyboard())
+    return ConversationHandler.END
+
+async def receive_mod(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    doc = update.message.document
+    if not doc or not doc.file_name.endswith(".zip"):
+        await update.message.reply_text("⚠️ Нужен .zip"); return WAIT_MOD
+    msg = await update.message.reply_text("⏳ Скачиваю...")
+    tmp = os.path.join(BASE_DIR, "_tmp.zip")
+    nf = await doc.get_file(); await nf.download_to_drive(tmp)
+    if os.path.exists(FILE_MOD): os.remove(FILE_MOD)
+    os.replace(tmp, FILE_MOD)
+    cache.pop("mod", None); save_json(CACHE_FILE, cache)
+    await msg.edit_text("✅ Мод установлен!", reply_markup=admin_keyboard())
+    return ConversationHandler.END
+
+# ================== ЗАПУСК ==================
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    conv = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(button_handler, pattern="^paid$"),
+            CallbackQueryHandler(button_handler, pattern="^enter_br_key$"),
+            CallbackQueryHandler(button_handler, pattern="^create_br_key$"),
+            CallbackQueryHandler(button_handler, pattern="^upload_jni$"),
+            CallbackQueryHandler(button_handler, pattern="^upload_mod$"),
+            CallbackQueryHandler(button_handler, pattern="^enter_promo$"),
+            CallbackQueryHandler(button_handler, pattern="^create_promo$"),
+        ],
+        states={
+            WAIT_SCREENSHOT: [MessageHandler(filters.ALL & ~filters.COMMAND, receive_screenshot)],
+            WAIT_BR_KEY: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_br_key)],
+            WAIT_KEY_LIMIT: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_key_limit)],
+            WAIT_PROMO_INPUT: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_promo_input)],
+            WAIT_PROMO_LIMIT: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_promo_limit)],
+            WAIT_JNI: [MessageHandler(filters.Document.ALL, receive_jni)],
+            WAIT_MOD: [MessageHandler(filters.Document.ALL, receive_mod)],
+        },
+        fallbacks=[CommandHandler("cancel", lambda u, c: u.message.reply_text("Отменено."))],
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(conv)
+    app.add_handler(CallbackQueryHandler(button_handler))
+
+    print("🤖 Бот запущен...")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
